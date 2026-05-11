@@ -1,0 +1,13 @@
+.env
+__pycache__/
+*.pyc
+.DS_Store
+
+# Large local assets
+New Plant Diseases Dataset(Augmented)/
+plant_disease_resnet50.keras
+*.keras
+training_checkpoints/
+data_training_executed.ipynb
+training_full.log
+*.log

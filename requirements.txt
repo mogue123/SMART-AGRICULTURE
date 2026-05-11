@@ -1,0 +1,12 @@
+streamlit
+tensorflow
+torch
+torchvision
+lightning
+pandas
+numpy
+requests
+certifi
+urllib3
+Pillow
+kagglehub

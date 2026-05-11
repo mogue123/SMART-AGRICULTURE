@@ -1,0 +1,5 @@
+{
+  "python.defaultInterpreterPath": "${env:USERPROFILE}\\sa_venv\\Scripts\\python.exe",
+  "jupyter.interpreterStartupBanner": "off",
+  "python.terminal.activateEnvironment": true
+}
