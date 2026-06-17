@@ -11,3 +11,5 @@ training_checkpoints/
 data_training_executed.ipynb
 training_full.log
 *.log
+data/soil_sensors.db
+data/irrigation_sensors.db

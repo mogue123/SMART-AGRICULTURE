@@ -313,6 +313,74 @@ def geocode_place(place_name: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def _format_address_from_nominatim(data: Dict[str, Any]) -> str:
+    addr = data.get("address") or {}
+    locality = (
+        addr.get("city")
+        or addr.get("town")
+        or addr.get("village")
+        or addr.get("hamlet")
+        or addr.get("municipality")
+        or addr.get("county")
+    )
+    parts: List[str] = []
+    if locality:
+        parts.append(str(locality))
+    region = addr.get("state") or addr.get("region")
+    if region and region != locality:
+        parts.append(str(region))
+    country = addr.get("country")
+    if country:
+        parts.append(str(country))
+    if parts:
+        return ", ".join(parts)
+    display = data.get("display_name")
+    return str(display) if display else ""
+
+
+def reverse_geocode(lat: float, lon: float) -> Optional[Dict[str, Any]]:
+    """Convertit des coordonnées GPS en libellé de lieu lisible (Nominatim reverse)."""
+    url = "https://nominatim.openstreetmap.org/reverse"
+    params = {
+        "lat": lat,
+        "lon": lon,
+        "format": "json",
+        "zoom": 14,
+        "addressdetails": 1,
+    }
+    headers = {"User-Agent": "smartagri-front/1.0"}
+    try:
+        data = _get_json(url, params=params, headers=headers)
+    except Exception:
+        return None
+    if not data or data.get("error"):
+        return None
+    name = _format_address_from_nominatim(data)
+    if not name:
+        return None
+    return {
+        "name": name,
+        "display_name": data.get("display_name"),
+        "lat": lat,
+        "lon": lon,
+    }
+
+
+def get_ip_geolocation() -> Optional[Dict[str, Any]]:
+    """Position approximative via l'adresse IP publique (secours si le GPS est refusé)."""
+    try:
+        data = _get_json("https://get.geojs.io/v1/ip/geo.json", timeout=10)
+    except Exception:
+        return None
+    lat, lon = data.get("latitude"), data.get("longitude")
+    if lat in (None, "") or lon in (None, ""):
+        return None
+    lat_f, lon_f = float(lat), float(lon)
+    parts = [p for p in (data.get("city"), data.get("region"), data.get("country")) if p]
+    name = ", ".join(str(p) for p in parts) if parts else f"{lat_f:.4f}, {lon_f:.4f}"
+    return {"name": name, "lat": lat_f, "lon": lon_f, "source": "ip"}
+
+
 def get_current_weather(lat: float, lon: float) -> Dict[str, Any]:
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
@@ -551,17 +619,173 @@ def check_aquaspy_key() -> Dict[str, Any]:
 
 
 def water_saving_actions(soil_moisture_pct: float, method: str = "drip") -> List[str]:
-    actions = []
+    return [item["action"] for item in water_saving_action_items(soil_moisture_pct, method)]
+
+
+def water_saving_action_items(soil_moisture_pct: float, method: str = "drip") -> List[Dict[str, str]]:
+    items: List[Dict[str, str]] = []
     if soil_moisture_pct > 45:
-        actions.append("Réduire légèrement l'irrigation (sol déjà humide).")
+        items.append(
+            {
+                "key": "reduce_irrigation",
+                "title": "Réduction d'apport",
+                "priority": "Moyenne",
+                "icon": "💧",
+                "action": "Réduire légèrement l'irrigation (sol déjà humide).",
+                "reason": "L'humidité sol dépasse 45 % — risque de gaspillage.",
+            }
+        )
     if method == "drip":
-        actions.append("Privilégier le goutte-à-goutte pour limiter les pertes.")
+        items.append(
+            {
+                "key": "drip",
+                "title": "Goutte à goutte",
+                "priority": "Élevée",
+                "icon": "🚿",
+                "action": "Privilégier le goutte-à-goutte pour limiter les pertes.",
+                "reason": "Méthode la plus efficiente pour l'apport ciblé à la racine.",
+            }
+        )
     elif method == "sprinkler":
-        actions.append("Arroser tôt le matin pour réduire l'évaporation.")
+        items.append(
+            {
+                "key": "sprinkler",
+                "title": "Aspersion",
+                "priority": "Moyenne",
+                "icon": "🌦️",
+                "action": "Arroser tôt le matin pour réduire l'évaporation.",
+                "reason": "Températures plus basses et humidité relative plus stable le matin.",
+            }
+        )
     else:
-        actions.append("Surveiller le ruissellement et ajuster les volumes.")
-    actions.append("Couvrir le sol (paillis) pour retenir l'humidité.")
-    return actions
+        items.append(
+            {
+                "key": "surface",
+                "title": "Irrigation de surface",
+                "priority": "Moyenne",
+                "icon": "🌊",
+                "action": "Surveiller le ruissellement et ajuster les volumes.",
+                "reason": "Pertes par ruissellement plus fréquentes qu'en goutte-à-goutte.",
+            }
+        )
+    items.append(
+        {
+            "key": "mulch",
+            "title": "Paillage",
+            "priority": "Élevée",
+            "icon": "🌿",
+            "action": "Couvrir le sol (paillis) pour retenir l'humidité.",
+            "reason": "Réduit l'évaporation en surface et stabilise la température du sol.",
+        }
+    )
+    return items
+
+
+def irrigation_recommendation_plan(
+    temp_c: float,
+    humidity_pct: float,
+    wind_kmh: float,
+    rain_mm: float,
+    soil_moisture_pct: float,
+    crop_stage: str = "vegetative",
+    irrigation_method: str = "drip",
+    irrigation_efficiency: float = 0.9,
+    target_moisture_pct: float = 35.0,
+) -> Dict[str, Any]:
+    """Plan d'irrigation structuré à partir des relevés capteurs."""
+    need = estimate_daily_water_need_l_m2(
+        temp_c, humidity_pct, wind_kmh, rain_mm, crop_stage=crop_stage
+    )
+    sched = optimize_irrigation_schedule(
+        soil_moisture_pct,
+        need,
+        irrigation_efficiency=irrigation_efficiency,
+        target_moisture_pct=target_moisture_pct,
+    )
+    items: List[Dict[str, str]] = []
+
+    if rain_mm > 1.0:
+        items.append(
+            {
+                "key": "rain_skip",
+                "title": "Pluie récente",
+                "priority": "Élevée",
+                "icon": "🌧️",
+                "action": "Reporter l'irrigation : pluie détectée par le pluviomètre.",
+                "reason": f"Précipitations mesurées : {rain_mm:.1f} mm.",
+            }
+        )
+    if soil_moisture_pct < 20:
+        items.append(
+            {
+                "key": "soil_critical",
+                "title": "Humidité sol critique",
+                "priority": "Élevée",
+                "icon": "🏜️",
+                "action": "Irriguer en priorité — sol très sec.",
+                "reason": f"Humidité sol à {soil_moisture_pct:.1f} % (seuil critique < 20 %).",
+            }
+        )
+    elif soil_moisture_pct < target_moisture_pct:
+        items.append(
+            {
+                "key": "soil_below_target",
+                "title": "Humidité sous cible",
+                "priority": "Moyenne",
+                "icon": "💧",
+                "action": f"Programmer un apport de {sched['recommended_l_m2']} L/m²·j.",
+                "reason": (
+                    f"Écart à la cible ({target_moisture_pct:.0f} %) : "
+                    f"sol à {soil_moisture_pct:.1f} %."
+                ),
+            }
+        )
+
+    if temp_c >= 30 and humidity_pct < 45:
+        items.append(
+            {
+                "key": "evap_high",
+                "title": "Évapotranspiration élevée",
+                "priority": "Élevée",
+                "icon": "☀️",
+                "action": "Surveiller le stress hydrique et augmenter la fréquence si besoin.",
+                "reason": f"Conditions chaudes et sèches : {temp_c:.1f} °C, {humidity_pct:.0f} % HR.",
+            }
+        )
+    if wind_kmh >= 15:
+        items.append(
+            {
+                "key": "wind",
+                "title": "Vent fort",
+                "priority": "Moyenne",
+                "icon": "💨",
+                "action": "Éviter l'aspersion en cas de vent ; privilégier le goutte-à-goutte.",
+                "reason": f"Vent mesuré : {wind_kmh:.1f} km/h — pertes par dérive possibles.",
+            }
+        )
+
+    items.append(
+        {
+            "key": "frequency",
+            "title": "Fréquence d'irrigation",
+            "priority": "Moyenne",
+            "icon": "📅",
+            "action": f"Fréquence indicative : {sched['frequency']}.",
+            "reason": f"Basé sur l'humidité sol actuelle ({soil_moisture_pct:.1f} %).",
+        }
+    )
+
+    saving_items = water_saving_action_items(soil_moisture_pct, method=irrigation_method)
+    items.extend(saving_items)
+
+    return {
+        "daily_need_l_m2": need,
+        "schedule": sched,
+        "items": items,
+        "count": len(items),
+        "crop_stage": crop_stage,
+        "irrigation_method": irrigation_method,
+    }
 
 
 def track_growth(records: List[Dict[str, Any]]) -> pd.DataFrame:
@@ -617,24 +841,104 @@ def analyze_soil(
 
 
 def fertilizer_recommendation(soil_report: Dict[str, Any], crop_type: str = "general") -> Dict[str, Any]:
-    actions: List[str] = []
+    items: List[Dict[str, str]] = []
+
     if soil_report.get("nitrogen_status") == "low":
-        actions.append("Ajouter un engrais riche en azote.")
+        items.append(
+            {
+                "key": "nitrogen",
+                "title": "Azote (N)",
+                "priority": "Élevée",
+                "icon": "🌱",
+                "action": "Ajouter un engrais riche en azote (urée, compost enrichi).",
+                "reason": "Azote insuffisant — risque de ralentissement végétatif.",
+            }
+        )
     if soil_report.get("phosphorus_status") == "low":
-        actions.append("Ajouter une source de phosphore.")
+        items.append(
+            {
+                "key": "phosphorus",
+                "title": "Phosphore (P)",
+                "priority": "Élevée",
+                "icon": "🌿",
+                "action": "Ajouter une source de phosphore (superphosphate, fumier composté).",
+                "reason": "Phosphore bas — développement racinaire et floraison limités.",
+            }
+        )
     if soil_report.get("potassium_status") == "low":
-        actions.append("Ajouter une source de potassium.")
+        items.append(
+            {
+                "key": "potassium",
+                "title": "Potassium (K)",
+                "priority": "Moyenne",
+                "icon": "🍅",
+                "action": "Ajouter une source de potassium (sulfate de potasse, cendres de bois).",
+                "reason": "Potassium insuffisant — qualité des fruits et résistance au stress.",
+            }
+        )
     if soil_report.get("ph_status") == "acidic":
-        actions.append("Appliquer de la chaux agricole pour augmenter le pH.")
+        items.append(
+            {
+                "key": "ph_acidic",
+                "title": "pH acide",
+                "priority": "Moyenne",
+                "icon": "⚗️",
+                "action": "Appliquer de la chaux agricole pour augmenter le pH.",
+                "reason": "Sol trop acide — disponibilité des nutriments réduite.",
+            }
+        )
     elif soil_report.get("ph_status") == "alkaline":
-        actions.append("Ajouter soufre / matière organique pour réduire le pH.")
+        items.append(
+            {
+                "key": "ph_alkaline",
+                "title": "pH alcalin",
+                "priority": "Moyenne",
+                "icon": "⚗️",
+                "action": "Ajouter soufre ou matière organique pour réduire le pH.",
+                "reason": "Sol trop basique — carences en fer et manganèse possibles.",
+            }
+        )
     if soil_report.get("soil_moisture_status") == "low":
-        actions.append("Augmenter la fréquence d'irrigation et pailler.")
+        items.append(
+            {
+                "key": "moisture_low",
+                "title": "Humidité du sol",
+                "priority": "Élevée",
+                "icon": "💧",
+                "action": "Augmenter la fréquence d'irrigation et pailler le sol.",
+                "reason": "Humidité basse — stress hydrique sur la culture.",
+            }
+        )
     elif soil_report.get("soil_moisture_status") == "high":
-        actions.append("Améliorer le drainage et réduire l'irrigation.")
-    if not actions:
-        actions.append("Sol équilibré, maintenir le plan de fertilisation.")
-    return {"crop_type": crop_type, "recommendations": actions}
+        items.append(
+            {
+                "key": "moisture_high",
+                "title": "Humidité du sol",
+                "priority": "Moyenne",
+                "icon": "💧",
+                "action": "Améliorer le drainage et réduire l'irrigation.",
+                "reason": "Sol trop humide — risque d'asphyxie racinaire.",
+            }
+        )
+
+    if not items:
+        items.append(
+            {
+                "key": "balanced",
+                "title": "Sol équilibré",
+                "priority": "Faible",
+                "icon": "✅",
+                "action": "Maintenir le plan de fertilisation actuel.",
+                "reason": "Tous les indicateurs sont dans les plages optimales.",
+            }
+        )
+
+    return {
+        "crop_type": crop_type,
+        "recommendations": [item["action"] for item in items],
+        "items": items,
+        "count": len(items),
+    }
 
 
 def estimate_daily_water_need_l_m2(

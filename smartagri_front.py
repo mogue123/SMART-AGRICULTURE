@@ -4,6 +4,7 @@ SmartAgri — tableau de bord agriculture de précision (Streamlit).
 from __future__ import annotations
 
 import sys
+from datetime import timedelta
 from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List
@@ -14,6 +15,9 @@ import streamlit as st
 from PIL import Image
 
 import smartagri_services as svc
+import smartagri_irrigation_sensor as irrigation_sensor
+import smartagri_soil_sensor as soil_sensor
+from geolocation_component import get_geolocation
 
 _ROOT = Path(__file__).resolve().parent
 
@@ -235,7 +239,175 @@ def soil_status_html(report: Dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-# ——— UI par module ———
+def _render_action_cards(items: List[Dict[str, Any]], title: str) -> None:
+    st.markdown(f"#### {title}")
+    if not items:
+        st.info("Aucune recommandation pour le moment.")
+        return
+
+    priority_styles = {
+        "Élevée": ("#c0392b", "#fdecea"),
+        "Moyenne": ("#d68910", "#fef5e7"),
+        "Faible": ("#1b6e3f", "#e8f6ee"),
+    }
+    high_count = sum(1 for i in items if i.get("priority") == "Élevée")
+    c1, c2 = st.columns(2)
+    c1.metric("Actions proposées", len(items))
+    c2.metric("Priorité élevée", high_count)
+
+    for idx, item in enumerate(items, 1):
+        priority = str(item.get("priority", "Moyenne"))
+        color, bg = priority_styles.get(priority, ("#5d6d7e", "#f4f6f7"))
+        with st.container(border=True):
+            st.markdown(
+                f"""
+<div style="display:flex;align-items:center;gap:0.5rem;margin-bottom:0.35rem;">
+  <span style="font-size:1.35rem;">{item.get('icon', '📋')}</span>
+  <strong>{idx}. {item.get('title', 'Recommandation')}</strong>
+  <span style="margin-left:auto;padding:0.15rem 0.55rem;border-radius:999px;
+    font-size:0.75rem;font-weight:600;color:{color};background:{bg};border:1px solid {color}33;">
+    Priorité {priority.lower()}
+  </span>
+</div>
+<p style="margin:0.25rem 0 0.5rem 0;color:#1a241c;"><strong>Action :</strong> {item.get('action', '')}</p>
+<p style="margin:0;color:#5a6b5e;font-size:0.92rem;"><em>{item.get('reason', '')}</em></p>
+                """,
+                unsafe_allow_html=True,
+            )
+
+
+def _format_reading_time(iso_ts: str) -> str:
+    try:
+        return pd.to_datetime(iso_ts, utc=True).strftime("%d/%m/%Y %H:%M:%S UTC")
+    except Exception:
+        return iso_ts
+
+
+def _render_soil_analysis(reading: Dict[str, Any], sensor: Dict[str, Any]) -> None:
+    crop_type = str(sensor.get("crop_type", "Tomate"))
+    report = svc.analyze_soil(
+        float(reading["soil_moisture_pct"]),
+        float(reading["nitrogen_ppm"]),
+        float(reading["phosphorus_ppm"]),
+        float(reading["potassium_ppm"]),
+        float(reading["ph"]),
+    )
+    plan = svc.fertilizer_recommendation(report, crop_type=crop_type)
+    items = plan.get("items", [])
+
+    st.markdown("#### Diagnostic sol (API)")
+    st.markdown(soil_status_html(report), unsafe_allow_html=True)
+    _render_action_cards(items, "Plan de nutrition — recommandations API")
+    st.caption(f"Culture : {plan.get('crop_type', crop_type)}")
+
+
+def _render_soil_sensor_reading(sensor_id: str, ingest: bool) -> None:
+    soil_sensor.ensure_demo_sensor(sensor_id)
+    if ingest:
+        reading = soil_sensor.simulate_and_ingest(sensor_id)
+    else:
+        reading = soil_sensor.get_latest_reading(sensor_id)
+
+    if not reading:
+        st.warning("Aucun relevé en base — cliquez sur « Actualiser » pour simuler un envoi capteur.")
+        return
+
+    sensor = soil_sensor.get_sensor(sensor_id) or {}
+    st.caption(
+        f"Capteur `{sensor_id}` · {sensor.get('parcel_name', '—')} · "
+        f"Dernier envoi : {_format_reading_time(str(reading.get('recorded_at', '')))}"
+    )
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Humidité sol", f"{reading['soil_moisture_pct']:.1f} %")
+    m2.metric("Azote N", f"{reading['nitrogen_ppm']:.1f} ppm")
+    m3.metric("Phosphore P", f"{reading['phosphorus_ppm']:.1f} ppm")
+    m4.metric("Potassium K", f"{reading['potassium_ppm']:.1f} ppm")
+    m5.metric("pH", f"{reading['ph']:.2f}")
+    temp = reading.get("temperature_c")
+    m6.metric("Temp. sol", f"{temp:.1f} °C" if temp is not None else "—")
+
+    b1, b2, b3 = st.columns(3)
+    batt = reading.get("battery_pct")
+    sig = reading.get("signal_strength")
+    b1.metric("Batterie capteur", f"{batt:.0f} %" if batt is not None else "—")
+    b2.metric("Signal radio", f"{sig} %" if sig is not None else "—")
+    b3.metric("Source", str(reading.get("source", "simulated")))
+
+    st.divider()
+    _render_soil_analysis(reading, sensor)
+
+    history = soil_sensor.get_reading_history(sensor_id, limit=20)
+    if len(history) > 1:
+        with st.expander("Historique capteur (base de données)", expanded=False):
+            hist_df = pd.DataFrame(history)
+            hist_df["recorded_at"] = pd.to_datetime(hist_df["recorded_at"], utc=True)
+            chart_df = hist_df.sort_values("recorded_at").set_index("recorded_at")[
+                ["soil_moisture_pct", "nitrogen_ppm", "phosphorus_ppm", "potassium_ppm"]
+            ]
+            st.line_chart(chart_df, use_container_width=True)
+            display_cols = [
+                "recorded_at",
+                "soil_moisture_pct",
+                "nitrogen_ppm",
+                "phosphorus_ppm",
+                "potassium_ppm",
+                "ph",
+                "temperature_c",
+                "battery_pct",
+            ]
+            st.dataframe(
+                hist_df[display_cols].sort_values("recorded_at", ascending=False),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+@st.fragment(run_every=timedelta(seconds=15))
+def _soil_sensor_auto_panel(sensor_id: str) -> None:
+    _render_soil_sensor_reading(sensor_id, ingest=True)
+
+
+def page_sol() -> None:
+    st.subheader("Sol & plan de nutrition")
+    st.caption(
+        "Flux automatique capteur terrain → base SQLite → analyse NPK / pH / humidité "
+        "et recommandations d’engrais."
+    )
+
+    soil_sensor.init_soil_db()
+    soil_sensor.ensure_demo_sensor()
+    if "sol_deficit_seeded" not in st.session_state:
+        soil_sensor.seed_deficit_scenario(soil_sensor.DEFAULT_SENSOR_ID)
+        st.session_state.sol_deficit_seeded = True
+
+    sensors = soil_sensor.list_sensors()
+    sensor_ids = [s["sensor_id"] for s in sensors] or [soil_sensor.DEFAULT_SENSOR_ID]
+
+    sensor_id = st.selectbox(
+        "Capteur sol",
+        sensor_ids,
+        format_func=lambda sid: next(
+            (f"{s['sensor_id']} — {s['parcel_name']}" for s in sensors if s["sensor_id"] == sid),
+            sid,
+        ),
+        key="sol_sensor_id",
+    )
+
+    c_ctrl1, c_ctrl2, c_ctrl3 = st.columns([2, 1, 2])
+    with c_ctrl1:
+        auto_refresh = st.toggle("Actualisation automatique (15 s)", value=True, key="sol_auto_refresh")
+    with c_ctrl2:
+        if st.button("Actualiser", type="primary", help="Simule un nouvel envoi capteur → base de données"):
+            soil_sensor.simulate_and_ingest(sensor_id)
+            st.rerun()
+    with c_ctrl3:
+        st.caption(f"Base dédiée : `{soil_sensor.DB_PATH}`")
+
+    if auto_refresh:
+        _soil_sensor_auto_panel(sensor_id)
+    else:
+        _render_soil_sensor_reading(sensor_id, ingest=False)
 
 
 def page_accueil() -> None:
@@ -260,7 +432,8 @@ def page_accueil() -> None:
         st.markdown("**Par où commencer ?**")
         st.markdown(
             "- **Météo & parcelle** : saisir un lieu pour obtenir conditions actuelles  \n"
-            "- **Sol & nutrition / Eau & irrigation** : analyses et recommandations  \n"
+            "- **Sol & nutrition** : flux capteur sol simulé → base de données → recommandations  \n"
+            "- **Eau & irrigation** : capteurs IoT météo / pluie / sol → base dédiée → planning  \n"
             "- **Diagnostic IA** : charger une image de feuille ou de plante"
         )
 
@@ -352,11 +525,106 @@ def page_dataset() -> None:
             st.error(str(exc))
 
 
+def _resolve_meteo_place_from_coords(lat: float, lon: float) -> str:
+    loc = svc.reverse_geocode(lat, lon)
+    if loc and loc.get("name"):
+        return str(loc["name"])
+    return f"{lat:.4f}, {lon:.4f}"
+
+
+def _init_meteo_geo_state() -> None:
+    if "meteo_place" not in st.session_state:
+        st.session_state.meteo_place = ""
+    if "meteo_geo_status" not in st.session_state:
+        st.session_state.meteo_geo_status = "pending"
+    if "meteo_geo_attempt" not in st.session_state:
+        st.session_state.meteo_geo_attempt = 0
+
+
+def _auto_detect_meteo_place() -> None:
+    _init_meteo_geo_state()
+    if st.session_state.meteo_geo_status != "pending":
+        return
+
+    geo_key = f"meteo_geolocation_{st.session_state.meteo_geo_attempt}"
+    geo = get_geolocation(component_key=geo_key)
+    if geo is None:
+        return
+
+    if geo.get("error"):
+        ip_loc = svc.get_ip_geolocation()
+        if ip_loc:
+            st.session_state.meteo_place = ip_loc["name"]
+            st.session_state.meteo_geo_status = "ip"
+        else:
+            st.session_state.meteo_geo_status = "failed"
+        return
+
+    coords = geo.get("coords") or {}
+    lat, lon = coords.get("latitude"), coords.get("longitude")
+    if lat is None or lon is None:
+        st.session_state.meteo_geo_status = "failed"
+        return
+
+    st.session_state.meteo_place = _resolve_meteo_place_from_coords(float(lat), float(lon))
+    st.session_state.meteo_geo_status = "gps"
+    accuracy = coords.get("accuracy")
+    st.session_state.meteo_geo_accuracy = float(accuracy) if accuracy is not None else None
+
+
+def _meteo_geo_status_caption() -> None:
+    status = st.session_state.get("meteo_geo_status")
+    if status == "pending":
+        st.caption(
+            "Détection automatique de votre position… "
+            "(autorisez l’accès à la localisation si le navigateur le demande)"
+        )
+    elif status == "gps":
+        acc = st.session_state.get("meteo_geo_accuracy")
+        if acc:
+            st.caption(f"Position détectée (précision ~{acc:.0f} m) — le champ ci-dessous reste modifiable.")
+        else:
+            st.caption("Position détectée — le champ ci-dessous reste modifiable.")
+    elif status == "ip":
+        st.caption("Position approximative (adresse IP) — précisez le lieu si besoin.")
+    elif status == "failed":
+        st.caption("Position non détectée — saisissez un lieu manuellement.")
+
+
 def page_meteo() -> None:
     st.subheader("Météo & géolocalisation")
     st.caption("Géocodage (Nominatim) puis conditions actuelles (Open-Meteo).")
-    place = st.text_input("Lieu ou adresse", value="Tunis", placeholder="Ville, région…")
+    st.markdown(
+        """
+<style>
+  iframe[title*="geolocation"] {
+    height: 0 !important;
+    min-height: 0 !important;
+    visibility: hidden;
+    border: none !important;
+  }
+</style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    _auto_detect_meteo_place()
+    _meteo_geo_status_caption()
+
+    col_place, col_geo = st.columns([5, 1])
+    with col_place:
+        place = st.text_input("Lieu ou adresse", key="meteo_place", placeholder="Ville, région…")
+    with col_geo:
+        st.write("")
+        if st.button("📍", help="Actualiser ma position"):
+            st.session_state.meteo_geo_status = "pending"
+            st.session_state.meteo_geo_attempt = int(st.session_state.meteo_geo_attempt) + 1
+            st.rerun()
+
     if st.button("Obtenir la météo", type="primary"):
+        if not (place or "").strip():
+            st.warning("Indiquez un lieu ou attendez la détection automatique de votre position.")
+            return
         try:
             loc = svc.geocode_place(place)
             if not loc:
@@ -373,74 +641,165 @@ def page_meteo() -> None:
             with st.container(border=True):
                 st.markdown("**Recommandation irrigation**")
                 st.info(reco)
-            with st.expander("Données brutes (JSON)"):
-                st.json({"location": loc, "weather": weather})
         except Exception as exc:
             st.error(str(exc))
 
 
-def page_sol() -> None:
-    st.subheader("Sol & plan de nutrition")
-    st.caption("Analyse indicative NPK, pH et humidité — recommandations d’engrais.")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        moisture = st.number_input("Humidité du sol (%)", 0.0, 100.0, 22.0)
-        n_ppm = st.number_input("Azote N (ppm)", 0.0, 500.0, 14.0)
-    with c2:
-        p_ppm = st.number_input("Phosphore P (ppm)", 0.0, 500.0, 18.0)
-        k_ppm = st.number_input("Potassium K (ppm)", 0.0, 1000.0, 110.0)
-    with c3:
-        ph = st.number_input("pH", 0.0, 14.0, 5.6)
-        crop_type = st.text_input("Culture", "Tomate")
-    if st.button("Analyser et recommander", type="primary"):
-        report = svc.analyze_soil(moisture, n_ppm, p_ppm, k_ppm, ph)
-        plan = svc.fertilizer_recommendation(report, crop_type=crop_type)
-        st.markdown(soil_status_html(report), unsafe_allow_html=True)
-        st.divider()
-        st.markdown(f"**Culture :** {plan.get('crop_type', crop_type)}")
-        for i, line in enumerate(plan.get("recommendations", []), 1):
-            st.markdown(f"{i}. {line}")
+# ——— UI par module ———
+@st.fragment(run_every=timedelta(seconds=15))
+def _irrigation_sensor_auto_panel(parcel_id: str) -> None:
+    _render_irrigation_sensor_snapshot(parcel_id, ingest=True)
+
+
+def _render_irrigation_sensor_snapshot(parcel_id: str, ingest: bool) -> None:
+    irrigation_sensor.ensure_demo_parcel(parcel_id)
+    if ingest:
+        irrigation_sensor.simulate_and_ingest_all(parcel_id)
+
+    snapshot = irrigation_sensor.get_parcel_snapshot(parcel_id)
+    if not snapshot:
+        st.warning("Aucun relevé capteur — cliquez sur « Actualiser ».")
+        return
+
+    settings = snapshot.get("settings") or {}
+    weather = snapshot["weather"]
+    rain = snapshot["rain"]
+    soil = snapshot["soil"]
+    crop_stage = str(settings.get("crop_stage", "fruiting"))
+    irr_method = str(settings.get("irrigation_method", "drip"))
+    stage_label = STAGE_FR.get(crop_stage, crop_stage)
+
+    st.caption(
+        f"Parcelle `{parcel_id}` · {settings.get('parcel_name', '—')} · "
+        f"Dernier sync : {_format_reading_time(str(weather.get('recorded_at', '')))}"
+    )
+
+    st.markdown("##### Capteurs IoT — dernières mesures")
+    s1, s2, s3 = st.columns(3)
+    with s1:
+        with st.container(border=True):
+            st.markdown("**Station météo**")
+            st.caption(f"`{weather.get('sensor_id', '—')}`")
+            st.metric("Température", f"{weather['temperature_c']:.1f} °C")
+            st.metric("Humidité air", f"{weather['humidity_pct']:.0f} %")
+            st.metric("Vent", f"{weather['wind_kmh']:.1f} km/h")
+    with s2:
+        with st.container(border=True):
+            st.markdown("**Pluviomètre**")
+            st.caption(f"`{rain.get('sensor_id', '—')}`")
+            st.metric("Pluie", f"{rain['rain_mm']:.1f} mm")
+            st.metric("Batterie", f"{rain.get('battery_pct', 0):.0f} %")
+            st.metric("Signal", f"{rain.get('signal_strength', '—')} %")
+    with s3:
+        with st.container(border=True):
+            st.markdown("**Sonde sol**")
+            st.caption(f"`{soil.get('sensor_id', '—')}`")
+            st.metric("Humidité sol", f"{soil['soil_moisture_pct']:.1f} %")
+            st.metric("Batterie", f"{soil.get('battery_pct', 0):.0f} %")
+            st.metric("Signal", f"{soil.get('signal_strength', '—')} %")
+
+    plan = svc.irrigation_recommendation_plan(
+        temp_c=float(weather["temperature_c"]),
+        humidity_pct=float(weather["humidity_pct"]),
+        wind_kmh=float(weather["wind_kmh"]),
+        rain_mm=float(rain["rain_mm"]),
+        soil_moisture_pct=float(soil["soil_moisture_pct"]),
+        crop_stage=crop_stage,
+        irrigation_method=irr_method,
+        irrigation_efficiency=float(settings.get("irrigation_efficiency", 0.9)),
+        target_moisture_pct=float(settings.get("target_moisture_pct", 35.0)),
+    )
+    sched = plan["schedule"]
+
+    st.divider()
+    st.markdown("##### Analyse irrigation (API)")
+    a1, a2, a3, a4 = st.columns(4)
+    a1.metric("Besoin estimé", f"{plan['daily_need_l_m2']} L/m²·j")
+    a2.metric("Volume conseillé", f"{sched['recommended_l_m2']} L/m²·j")
+    a3.metric("Fréquence", sched["frequency"])
+    a4.metric("Stade culture", stage_label)
+
+    _render_action_cards(plan.get("items", []), "Recommandations irrigation & économie d'eau")
+
+    history = irrigation_sensor.get_reading_history(parcel_id, limit=15)
+    if any(history.values()):
+        with st.expander("Historique capteurs (tables dédiées)", expanded=False):
+            if history["weather"]:
+                wdf = pd.DataFrame(history["weather"])
+                wdf["recorded_at"] = pd.to_datetime(wdf["recorded_at"], utc=True)
+                st.markdown("**Station météo** (`weather_readings`)")
+                st.line_chart(
+                    wdf.sort_values("recorded_at").set_index("recorded_at")[
+                        ["temperature_c", "humidity_pct", "wind_kmh"]
+                    ],
+                    use_container_width=True,
+                )
+            if history["rain"]:
+                rdf = pd.DataFrame(history["rain"])
+                rdf["recorded_at"] = pd.to_datetime(rdf["recorded_at"], utc=True)
+                st.markdown("**Pluviomètre** (`rain_readings`)")
+                st.line_chart(
+                    rdf.sort_values("recorded_at").set_index("recorded_at")[["rain_mm"]],
+                    use_container_width=True,
+                )
+            if history["soil"]:
+                sdf = pd.DataFrame(history["soil"])
+                sdf["recorded_at"] = pd.to_datetime(sdf["recorded_at"], utc=True)
+                st.markdown("**Humidité sol** (`soil_moisture_readings`)")
+                st.line_chart(
+                    sdf.sort_values("recorded_at").set_index("recorded_at")[["soil_moisture_pct"]],
+                    use_container_width=True,
+                )
 
 
 def page_eau() -> None:
     st.subheader("Eau & irrigation")
-    st.caption("Estimation du besoin journalier et fréquence indicative ; conseils d’économie d’eau.")
-    c1, c2 = st.columns(2)
-    with c1:
-        temp = st.number_input("Température (°C)", -10.0, 60.0, 29.0)
-        hum = st.number_input("Humidité air (%)", 0.0, 100.0, 38.0)
-        wind = st.number_input("Vent (km/h)", 0.0, 150.0, 14.0)
-    with c2:
-        rain = st.number_input("Pluie (mm)", 0.0, 200.0, 0.0)
-        soil_m = st.number_input("Humidité sol (%)", 0.0, 100.0, 24.0)
-        stage_keys = list(STAGE_FR.keys())
-        stage_labels = [STAGE_FR[k] for k in stage_keys]
-        idx = st.selectbox("Stade de la culture", range(len(stage_keys)), format_func=lambda i: stage_labels[i])
-        stage = stage_keys[idx]
-    if st.button("Calculer le besoin et le planning", type="primary"):
-        need = svc.estimate_daily_water_need_l_m2(temp, hum, wind, rain, crop_stage=stage)
-        sched = svc.optimize_irrigation_schedule(
-            soil_m, need, irrigation_efficiency=0.9, target_moisture_pct=35.0
-        )
-        a1, a2, a3 = st.columns(3)
-        a1.metric("Besoin estimé", f"{need} L/m²·j")
-        a2.metric("Volume conseillé (eff. 90 %)", f"{sched['recommended_l_m2']} L/m²·j")
-        a3.metric("Fréquence indicative", sched["frequency"])
-        st.caption(f"Humidité cible prise en compte : {sched['target_moisture_pct']} %")
-
-    st.divider()
-    st.markdown("**Économie d’eau**")
-    wm = st.number_input("Humidité sol pour les conseils (%)", 0.0, 100.0, 40.0, key="wm_save")
-    method = st.selectbox(
-        "Méthode d’irrigation",
-        [("drip", "Goutte à goutte"), ("sprinkler", "Aspersion"), ("surface", "À la raie / surface")],
-        format_func=lambda x: x[1],
-        key="irr_method",
+    st.caption(
+        "Flux IoT multi-capteurs (météo, pluie, sol) → tables SQLite dédiées → "
+        "calcul du besoin en eau et recommandations."
     )
-    if st.button("Afficher les actions", key="btn_save"):
-        actions = svc.water_saving_actions(wm, method=method[0])
-        for a in actions:
-            st.markdown(f"- {a}")
+
+    irrigation_sensor.init_irrigation_db()
+    irrigation_sensor.ensure_demo_parcel()
+    if "eau_demo_seeded" not in st.session_state:
+        irrigation_sensor.seed_demo_scenario()
+        st.session_state.eau_demo_seeded = True
+
+    parcels = irrigation_sensor.list_parcels()
+    parcel_ids = [p["parcel_id"] for p in parcels] or [irrigation_sensor.DEFAULT_PARCEL_ID]
+    parcel_id = st.selectbox(
+        "Parcelle irriguée",
+        parcel_ids,
+        format_func=lambda pid: next(
+            (f"{p['parcel_id']} — {p['parcel_name']}" for p in parcels if p["parcel_id"] == pid),
+            pid,
+        ),
+        key="eau_parcel_id",
+    )
+
+    sensors = irrigation_sensor.list_sensors(parcel_id)
+    if sensors:
+        with st.expander("Capteurs IoT enregistrés", expanded=False):
+            st.dataframe(
+                pd.DataFrame(sensors)[["sensor_id", "sensor_type", "label"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    c_ctrl1, c_ctrl2, c_ctrl3 = st.columns([2, 1, 2])
+    with c_ctrl1:
+        auto_refresh = st.toggle("Actualisation automatique (15 s)", value=True, key="eau_auto_refresh")
+    with c_ctrl2:
+        if st.button("Actualiser", type="primary", key="eau_refresh", help="Simule l'envoi des 3 capteurs IoT"):
+            irrigation_sensor.simulate_and_ingest_all(parcel_id)
+            st.rerun()
+    with c_ctrl3:
+        st.caption(f"Base dédiée : `{irrigation_sensor.DB_PATH}`")
+
+    if auto_refresh:
+        _irrigation_sensor_auto_panel(parcel_id)
+    else:
+        _render_irrigation_sensor_snapshot(parcel_id, ingest=False)
 
 
 def page_integrations() -> None:

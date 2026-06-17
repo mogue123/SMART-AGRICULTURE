@@ -14,7 +14,7 @@ if defined PY (
   echo [SmartAgri] Aucun venv trouve : %USERPROFILE%\sa_venv ni C:\venv-smartagri
   echo Creation recommandee :
   echo   python -m venv %%USERPROFILE%%\sa_venv
-  echo   %%USERPROFILE%%\sa_venv\Scripts\pip install tensorflow streamlit pandas numpy requests Pillow certifi urllib3 kagglehub
+  echo   %%USERPROFILE%%\sa_venv\Scripts\pip install -r requirements.txt
   echo.
   echo Lancement avec le Python par defaut ^(TensorFlow peut echouer : tensorflow.python^).
   python -m streamlit run smartagri_front.py %*

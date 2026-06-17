@@ -1,0 +1,76 @@
+<html>
+  <body>
+    <script>
+      function sendMessageToStreamlitClient(type, data) {
+        window.parent.postMessage(
+          Object.assign({ isStreamlitMessage: true, type: type }, data),
+          "*"
+        );
+      }
+
+      function sendDataToPython(data) {
+        sendMessageToStreamlitClient("streamlit:setComponentValue", data);
+      }
+
+      function init() {
+        sendMessageToStreamlitClient("streamlit:componentReady", { apiVersion: 1 });
+      }
+
+      function setFrameHeight(height) {
+        sendMessageToStreamlitClient("streamlit:setFrameHeight", { height: height });
+      }
+
+      function getLocation() {
+        return new Promise((resolve) => {
+          if (!navigator.geolocation) {
+            resolve({
+              error: {
+                code: 0,
+                message: "Browser does not support geolocation!",
+              },
+            });
+            return;
+          }
+
+          navigator.geolocation.getCurrentPosition(
+            (position) => {
+              resolve({
+                coords: {
+                  accuracy: position.coords.accuracy,
+                  altitude: position.coords.altitude,
+                  altitudeAccuracy: position.coords.altitudeAccuracy,
+                  heading: position.coords.heading,
+                  latitude: position.coords.latitude,
+                  longitude: position.coords.longitude,
+                  speed: position.coords.speed,
+                },
+                timestamp: position.timestamp,
+              });
+            },
+            (error) => {
+              resolve({
+                error: {
+                  code: error.code,
+                  message: error.message,
+                },
+              });
+            },
+            {
+              enableHighAccuracy: true,
+              timeout: 15000,
+              maximumAge: 0,
+            }
+          );
+        });
+      }
+
+      window.addEventListener("load", function () {
+        init();
+        setFrameHeight(0);
+        getLocation().then((value) => {
+          sendDataToPython({ value: value, dataType: "json" });
+        });
+      });
+    </script>
+  </body>
+</html>
