@@ -14,6 +14,9 @@ import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+import smartagri_userware as userware
+from smartagri_userware import ConsentRequiredError
+
 # Extensions d’images courantes (insensible à la casse via le suffixe)
 _IMAGE_SUFFIXES = frozenset(
     {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
@@ -274,6 +277,19 @@ def _get_json(
     return r.json()
 
 
+def _get_json_with_consent(
+    flow_id: str,
+    module: str,
+    payload_summary: str,
+    url: str,
+    params: Optional[Dict] = None,
+    headers: Optional[Dict] = None,
+    timeout: int = 30,
+) -> Any:
+    userware.require_consent(flow_id, module, payload_summary)
+    return _get_json(url, params=params, headers=headers, timeout=timeout)
+
+
 def check_free_apis() -> pd.DataFrame:
     checks: List[Dict[str, str]] = []
     try:
@@ -302,7 +318,14 @@ def geocode_place(place_name: str) -> Optional[Dict[str, Any]]:
     url = "https://nominatim.openstreetmap.org/search"
     params = {"q": place_name, "format": "json", "limit": 1}
     headers = {"User-Agent": "smartagri-front/1.0"}
-    result = _get_json(url, params=params, headers=headers)
+    result = _get_json_with_consent(
+        "geocoding_osm",
+        "meteo",
+        f"q={place_name[:80]}",
+        url,
+        params=params,
+        headers=headers,
+    )
     if not result:
         return None
     first = result[0]
@@ -350,7 +373,14 @@ def reverse_geocode(lat: float, lon: float) -> Optional[Dict[str, Any]]:
     }
     headers = {"User-Agent": "smartagri-front/1.0"}
     try:
-        data = _get_json(url, params=params, headers=headers)
+        data = _get_json_with_consent(
+            "geocoding_osm",
+            "meteo",
+            f"lat={lat:.4f}, lon={lon:.4f}",
+            url,
+            params=params,
+            headers=headers,
+        )
     except Exception:
         return None
     if not data or data.get("error"):
@@ -369,7 +399,13 @@ def reverse_geocode(lat: float, lon: float) -> Optional[Dict[str, Any]]:
 def get_ip_geolocation() -> Optional[Dict[str, Any]]:
     """Position approximative via l'adresse IP publique (secours si le GPS est refusé)."""
     try:
-        data = _get_json("https://get.geojs.io/v1/ip/geo.json", timeout=10)
+        data = _get_json_with_consent(
+            "location_ip",
+            "meteo",
+            "requête IP publique",
+            "https://get.geojs.io/v1/ip/geo.json",
+            timeout=10,
+        )
     except Exception:
         return None
     lat, lon = data.get("latitude"), data.get("longitude")
@@ -389,7 +425,13 @@ def get_current_weather(lat: float, lon: float) -> Dict[str, Any]:
         "current": "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m",
         "timezone": "auto",
     }
-    data = _get_json(url, params=params)
+    data = _get_json_with_consent(
+        "weather_openmeteo",
+        "meteo",
+        f"lat={lat:.4f}, lon={lon:.4f}",
+        url,
+        params=params,
+    )
     current = data.get("current", {})
     return {
         "temperature_c": current.get("temperature_2m"),
@@ -465,6 +507,12 @@ def get_agromonitoring_soil(
     api_key: str | None = None,
     create_if_empty: bool = True,
 ) -> Dict[str, Any]:
+    try:
+        userware.require_consent(
+            "partner_agromonitoring", "integrations", f"lat={lat:.4f}, lon={lon:.4f}"
+        )
+    except ConsentRequiredError as exc:
+        return {"source": "Agromonitoring", "error": str(exc)}
     key = api_key or os.getenv("AGROMONITORING_API_KEY")
     if not key:
         return {"source": "Agromonitoring", "error": "Définissez AGROMONITORING_API_KEY dans .env."}
@@ -517,13 +565,24 @@ def get_agromonitoring_soil(
 def search_usda_food_nutrients(
     query: str, api_key: str | None = None, page_size: int = 8
 ) -> Dict[str, Any]:
+    try:
+        userware.require_consent("partner_usda", "integrations", f"query={query[:60]}")
+    except ConsentRequiredError as exc:
+        return {"source": "USDA", "error": str(exc)}
     key = api_key or os.getenv("USDA_API_KEY")
     if not key:
         return {"source": "USDA", "error": "Définissez USDA_API_KEY dans .env."}
     url = "https://api.nal.usda.gov/fdc/v1/foods/search"
     params = {"api_key": key, "query": query, "pageSize": page_size}
     try:
-        data = _get_json(url, params=params, timeout=30)
+        data = _get_json_with_consent(
+            "partner_usda",
+            "integrations",
+            f"query={query[:60]}",
+            url,
+            params=params,
+            timeout=30,
+        )
         foods = data.get("foods", [])
         return {
             "source": "USDA",
@@ -542,6 +601,10 @@ def search_usda_food_nutrients(
 
 
 def get_cropx_soil_snapshot(field_id: str, api_token: str | None = None) -> Dict[str, Any]:
+    try:
+        userware.require_consent("partner_cropx", "integrations", f"field_id={field_id}")
+    except ConsentRequiredError as exc:
+        return {"source": "CropX", "error": str(exc)}
     token = api_token or os.getenv("CROPX_API_TOKEN")
     if not token:
         return {
@@ -563,7 +626,14 @@ def get_cropx_soil_snapshot(field_id: str, api_token: str | None = None) -> Dict
         url = url_template.replace("{field_id}", field_id).replace("{{field_id}}", field_id)
     headers = {"Authorization": f"Bearer {token}"}
     try:
-        data = _get_json(url, headers=headers, timeout=30)
+        data = _get_json_with_consent(
+            "partner_cropx",
+            "integrations",
+            f"field_id={field_id}",
+            url,
+            headers=headers,
+            timeout=30,
+        )
         return {"source": "CropX", "field_id": field_id, "data": data}
     except Exception as exc:
         return {"source": "CropX", "field_id": field_id, "error": str(exc)}
@@ -575,6 +645,12 @@ def get_fao_climate_data(
     end_year: int = 2024,
     timeout: int = 45,
 ) -> Dict[str, Any]:
+    try:
+        userware.require_consent(
+            "partner_fao", "integrations", f"country={country_code}"
+        )
+    except ConsentRequiredError as exc:
+        return {"source": "FAO", "status": "ERROR", "error": str(exc)}
     url = "https://fenixservices.fao.org/faostat/api/v1/en/Climate_Change/Emissions_Agriculture"
     params = {
         "area_code": country_code,
@@ -597,13 +673,24 @@ def get_fao_climate_data(
 
 
 def get_aquaspy_soil_moisture(field_id: str, api_key: str | None = None) -> Dict[str, Any]:
+    try:
+        userware.require_consent("partner_aquaspy", "integrations", f"field_id={field_id}")
+    except ConsentRequiredError as exc:
+        return {"source": "AquaSpy", "error": str(exc)}
     key = api_key or os.getenv("AQUASPY_API_KEY")
     if not key:
         return {"source": "AquaSpy", "error": "Définissez AQUASPY_API_KEY dans .env."}
     url = f"https://api.aquaspy.com/v1/fields/{field_id}/moisture"
     headers = {"Authorization": f"Bearer {key}"}
     try:
-        data = _get_json(url, headers=headers, timeout=25)
+        data = _get_json_with_consent(
+            "partner_aquaspy",
+            "integrations",
+            f"field_id={field_id}",
+            url,
+            headers=headers,
+            timeout=25,
+        )
         return {"source": "AquaSpy", "data": data}
     except Exception as exc:
         return {"source": "AquaSpy", "error": str(exc), "note": "URL peut varier selon le compte AquaSpy."}

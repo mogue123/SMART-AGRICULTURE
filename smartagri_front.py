@@ -17,7 +17,9 @@ from PIL import Image
 import smartagri_services as svc
 import smartagri_irrigation_sensor as irrigation_sensor
 import smartagri_soil_sensor as soil_sensor
+import smartagri_userware as userware
 from geolocation_component import get_geolocation
+from smartagri_userware import ConsentRequiredError
 
 _ROOT = Path(__file__).resolve().parent
 
@@ -90,6 +92,62 @@ def inject_styles() -> None:
   }
   div[data-testid="stVerticalBlockBorderWrapper"] {
     border-radius: 12px !important;
+  }
+  .sa-ia-hero {
+    background: #fafcfb;
+    color: #1a241c;
+    padding: 0.75rem 1rem;
+    border-radius: 10px;
+    margin-bottom: 0.65rem;
+    border: 1px solid #e4ece7;
+    border-left: 3px solid #1b6e3f;
+  }
+  .sa-ia-hero h3 {
+    margin: 0;
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: #1a241c;
+  }
+  .sa-ia-hero p {
+    margin: 0.25rem 0 0 0;
+    font-size: 0.86rem;
+    color: #5a6b5e;
+  }
+  .sa-ia-tip {
+    padding: 0.85rem 1rem;
+    border-radius: 12px;
+    background: #f4faf6;
+    border: 1px solid #d8ebe0;
+    font-size: 0.88rem;
+    color: #3d5245;
+    height: 100%;
+  }
+  .sa-ia-empty {
+    padding: 2.5rem 1.5rem;
+    border-radius: 14px;
+    border: 2px dashed #b8d4c4;
+    background: #f8fcf9;
+    text-align: center;
+    color: #5a6b5e;
+  }
+  .sa-ia-score-row {
+    margin: 0.35rem 0;
+  }
+  .sa-ia-score-label {
+    font-size: 0.84rem;
+    color: #2c3e34;
+    margin-bottom: 0.15rem;
+  }
+  .sa-ia-score-bar {
+    height: 8px;
+    border-radius: 999px;
+    background: #e8f0eb;
+    overflow: hidden;
+  }
+  .sa-ia-score-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #1b6e3f, #3d9970);
   }
 </style>
         """,
@@ -276,6 +334,310 @@ def _render_action_cards(items: List[Dict[str, Any]], title: str) -> None:
             )
 
 
+def _userware_blocked_banner(module_id: str) -> bool:
+    ready, missing = userware.module_ready(module_id)
+    if ready:
+        return False
+    module_label = userware.MODULES.get(module_id, {}).get("label", module_id)
+    if missing == ["Service désactivé"]:
+        st.warning(f"**Userware** — le service **{module_label}** est désactivé.")
+    else:
+        st.warning(
+            f"**Userware** — le service **{module_label}** est limité. "
+            f"Partages manquants : {' ; '.join(missing)}."
+        )
+    st.info(
+        "Activez le service et autorisez les partages nécessaires dans l'onglet "
+        "**Userware — Mes données → Mes choix**."
+    )
+    return True
+
+
+def _scope_badge_html(scope: str) -> str:
+    colors = {
+        "local": ("#1b5e20", "#e8f5e9"),
+        "internet": ("#0d47a1", "#e3f2fd"),
+        "partner": ("#4a148c", "#f3e5f5"),
+    }
+    color, bg = colors.get(scope, ("#37474f", "#eceff1"))
+    label = userware.SCOPE_LABELS.get(scope, scope)
+    return (
+        f'<span style="display:inline-block;padding:0.1rem 0.45rem;border-radius:0.35rem;'
+        f'font-size:0.72rem;font-weight:600;color:{color};background:{bg};'
+        f'border:1px solid {color}33;">{label}</span>'
+    )
+
+
+def _render_consent_flow_row(flow: Dict[str, Any], *, disabled: bool = False) -> None:
+    fid = str(flow["flow_id"])
+    key = f"consent_{fid}"
+    if key not in st.session_state:
+        st.session_state[key] = userware.has_consent(fid)
+    required = flow.get("required", False)
+    req_badge = "Nécessaire" if required else "Optionnel"
+    toggle_label = f"Partager : {flow.get('data_plain', flow.get('label', fid))}"
+    col_toggle, col_meta = st.columns([1.2, 2.8])
+    with col_toggle:
+        granted = st.toggle(toggle_label, key=key, disabled=disabled)
+        db_granted = userware.has_consent(fid)
+        if not disabled and granted != db_granted:
+            userware.set_consent(fid, granted)
+            st.rerun()
+    with col_meta:
+        st.markdown(
+            f"{_scope_badge_html(str(flow.get('scope', 'internet')))} "
+            f"<span style='font-size:0.8rem;color:#5a6b5e;'>{req_badge}</span>",
+            unsafe_allow_html=True,
+        )
+        st.caption(
+            f"→ {flow.get('recipient_plain', '—')} · {flow.get('sharing_plain', '')}"
+        )
+        with st.expander("Détail technique & RGPD", expanded=False):
+            st.markdown(
+                f"- **Identifiant technique :** `{fid}`\n"
+                f"- **Destinataire technique :** {flow.get('recipient', '—')}\n"
+                f"- **Données :** {flow.get('data_fields', '—')}\n"
+                f"- **Finalité :** {flow.get('purpose', '—')}\n"
+                f"- **Base légale :** {flow.get('legal_basis', '—')}\n"
+                f"- **Conservation :** {flow.get('retention', '—')}"
+            )
+
+
+def _render_consent_service_section(module_id: str) -> None:
+    meta = userware.MODULES[module_id]
+    flows = userware.flows_grouped_by_module().get(module_id, [])
+    enabled = userware.is_module_enabled(module_id)
+    status = userware.module_status_label(module_id)
+    status_colors = {"Prêt": "#2e7d32", "Incomplet": "#ef6c00", "Désactivé": "#757575"}
+    status_color = status_colors.get(status, "#757575")
+
+    with st.expander(f"{meta['label']} — {status}", expanded=(status == "Incomplet")):
+        st.markdown(f"**{meta['description']}**")
+        st.markdown(
+            f"<span style='color:{status_color};font-weight:600;'>État : {status}</span>",
+            unsafe_allow_html=True,
+        )
+        use_service = st.toggle(
+            "Utiliser ce service",
+            value=enabled,
+            key=f"mod_{module_id}",
+        )
+        if use_service != enabled:
+            userware.set_module_enabled(module_id, use_service)
+            st.rerun()
+
+        ready, missing = userware.module_ready(module_id)
+        if use_service and not ready:
+            st.warning(f"Partages manquants : {' ; '.join(missing)}")
+
+        st.markdown("**Quelles données partager pour ce service ?**")
+        for flow in flows:
+            _render_consent_flow_row(flow, disabled=not use_service)
+
+        if st.button(
+            f"Autoriser tout pour {meta['label']}",
+            key=f"grant_module_{module_id}",
+            disabled=not use_service,
+        ):
+            userware.set_module_consents(module_id, True)
+            _reset_consent_widget_state()
+            st.rerun()
+
+
+def _render_consent_summary_bar() -> None:
+    summary = userware.consent_summary()
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Services actifs", f"{summary['active_modules']} / {summary['total_modules']}")
+    c2.metric("Partages autorisés", summary["granted"])
+    c3.metric("Partages refusés", summary["denied"])
+    c4.metric("Non définis", summary["undefined"])
+
+
+def _render_data_overview() -> None:
+    st.markdown("#### Mes données — qui y a accès ?")
+    st.caption(
+        "Vue par type de donnée : voyez quels services utilisent chaque information "
+        "et si le partage est autorisé."
+    )
+    grouped = userware.flows_grouped_by_data_type()
+    for dtype, flows in grouped.items():
+        dtype_label = userware.DATA_TYPES.get(dtype, dtype)
+        with st.container(border=True):
+            st.markdown(f"**{dtype_label}**")
+            for flow in flows:
+                fid = str(flow["flow_id"])
+                module_id = str(flow.get("module", ""))
+                module_label = userware.MODULES.get(module_id, {}).get("label", module_id)
+                granted = userware.has_consent(fid)
+                status_icon = "✅" if granted else "⛔"
+                st.markdown(
+                    f"{status_icon} **{module_label}** — "
+                    f"{flow.get('sharing_plain', flow.get('label', ''))} "
+                    f"({flow.get('recipient_plain', '—')})"
+                )
+            st.caption(
+                "Modifiez les partages dans les sections par service ci-dessus."
+            )
+
+
+def _render_mes_choix_tab() -> None:
+    st.markdown("#### Mes choix")
+    st.caption(
+        "Choisissez les services SmartAgri à utiliser et, pour chacun, "
+        "quels partages de données vous autorisez."
+    )
+    _render_consent_summary_bar()
+    bc1, bc2 = st.columns(2)
+    with bc1:
+        if st.button("Tout accorder", key="uw_grant_all"):
+            _apply_all_consents(True)
+            st.success("Tous les partages sont autorisés.")
+            st.rerun()
+    with bc2:
+        if st.button("Tout refuser", key="uw_revoke_all"):
+            _apply_all_consents(False)
+            st.success("Tous les partages sont refusés.")
+            st.rerun()
+
+    st.divider()
+    view_mode = st.radio(
+        "Affichage",
+        ["Par service", "Mes données"],
+        horizontal=True,
+        key="uw_choices_view",
+        label_visibility="collapsed",
+    )
+    if view_mode == "Par service":
+        for module_id in userware.MODULES:
+            _render_consent_service_section(module_id)
+    else:
+        _render_data_overview()
+        st.divider()
+        st.markdown("**Configurer par service**")
+        for module_id in userware.MODULES:
+            _render_consent_service_section(module_id)
+
+
+def _reset_consent_widget_state() -> None:
+    """Réinitialise les toggles Streamlit pour qu'ils reflètent la base après action groupée."""
+    for flow in userware.DATA_FLOW_CATALOG:
+        st.session_state.pop(f"consent_{flow['flow_id']}", None)
+
+
+def _apply_all_consents(granted: bool) -> None:
+    userware.set_all_consents(granted)
+    _reset_consent_widget_state()
+
+
+def render_userware_wizard() -> None:
+    userware.init_userware_db()
+    if userware.is_wizard_done():
+        return
+    with st.container(border=True):
+        st.markdown("### Userware — échanges en pleine conscience")
+        st.write(
+            "Avant d'utiliser SmartAgri, choisissez comment vos données (localisation, capteurs, services) "
+            "peuvent être utilisées. Vous pourrez affiner **service par service** dans l'onglet Userware."
+        )
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            if st.button("Tout accepter (démo)", type="primary", key="uw_accept_all"):
+                _apply_all_consents(True)
+                userware.mark_wizard_done()
+                st.rerun()
+        with c2:
+            if st.button("Tout refuser", key="uw_deny_all"):
+                _apply_all_consents(False)
+                userware.mark_wizard_done()
+                st.rerun()
+        with c3:
+            if st.button("Configurer manuellement", key="uw_manual"):
+                userware.mark_wizard_done()
+                st.rerun()
+
+
+def page_userware() -> None:
+    userware.init_userware_db()
+    st.subheader("Userware — Mes données")
+    st.caption(
+        "Assistant de gestion de diffusion : catalogue des flux, consentements, composition de service, "
+        "journal d'audit et droits RGPD."
+    )
+
+    uw_tabs = st.tabs(
+        ["Comprendre", "Mes choix", "Journal", "Droits RGPD"]
+    )
+
+    with uw_tabs[0]:
+        st.markdown("#### Pourquoi le Userware ?")
+        st.write(
+            "Les services numériques collectent souvent des données **sans implication directe** de l'utilisateur. "
+            "Le Userware replace l'agriculteur au centre : **voir**, **choisir**, **composer** et **révoquer**."
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Sans Userware**")
+            st.markdown(
+                "- GPS et IP sans choix explicite\n"
+                "- Envoi automatique vers des services en ligne\n"
+                "- Capteurs écrits en base sans traçabilité\n"
+                "- Contrôle délégué au fournisseur"
+            )
+        with c2:
+            st.markdown("**Avec Userware**")
+            st.markdown(
+                "- Choix **par service** et par donnée partagée\n"
+                "- Activation ou désactivation de chaque service\n"
+                "- **Journal** de chaque échange (autorisé / bloqué)\n"
+                "- Export et effacement des données locales"
+            )
+        st.caption("Références : RGPD art. 5 (finalité, minimisation), art. 6-7 (consentement), art. 20 (portabilité).")
+
+    with uw_tabs[1]:
+        _render_mes_choix_tab()
+
+    with uw_tabs[2]:
+        st.markdown("#### Journal des échanges")
+        mod_filter = st.selectbox(
+            "Filtrer par module",
+            ["Tous"] + list(userware.MODULES.keys()),
+            key="audit_filter",
+        )
+        logs = userware.get_audit_log(
+            limit=80,
+            module=None if mod_filter == "Tous" else mod_filter,
+        )
+        if logs:
+            df = pd.DataFrame(logs)[
+                ["recorded_at", "flow_id", "module", "recipient", "status", "payload_summary"]
+            ]
+            st.dataframe(df, use_container_width=True, hide_index=True)
+        else:
+            st.info("Aucun échange enregistré pour l'instant.")
+
+    with uw_tabs[3]:
+        st.markdown("#### Vos droits")
+        st.download_button(
+            "Exporter mon dossier (JSON — portabilité)",
+            data=userware.export_rgpd_json(),
+            file_name="smartagri_userware_export.json",
+            mime="application/json",
+        )
+        if st.button("Révoquer tous les consentements", key="uw_withdraw"):
+            userware.revoke_all_consents()
+            _reset_consent_widget_state()
+            st.success("Tous les consentements sont révoqués.")
+            st.rerun()
+        if st.button("Effacer données locales (capteurs + journal)", key="uw_erase"):
+            results = userware.erase_local_user_data()
+            for k, v in results.items():
+                st.write(f"**{k}** : {v}")
+            for key in ("meteo_place", "meteo_geo_status", "meteo_geo_attempt"):
+                st.session_state.pop(key, None)
+            st.success("Données locales effacées.")
+        st.caption(f"Base Userware : `{userware.DB_PATH}`")
+
+
 def _format_reading_time(iso_ts: str) -> str:
     try:
         return pd.to_datetime(iso_ts, utc=True).strftime("%d/%m/%Y %H:%M:%S UTC")
@@ -302,7 +664,13 @@ def _render_soil_analysis(reading: Dict[str, Any], sensor: Dict[str, Any]) -> No
 
 
 def _render_soil_sensor_reading(sensor_id: str, ingest: bool) -> None:
+    if _userware_blocked_banner("sol"):
+        return
     soil_sensor.ensure_demo_sensor(sensor_id)
+    if ingest:
+        if not userware.check_and_log("sensor_soil_local", "sol", f"sensor={sensor_id}"):
+            st.warning("Ingestion capteur bloquée — consentement requis (Userware).")
+            ingest = False
     if ingest:
         reading = soil_sensor.simulate_and_ingest(sensor_id)
     else:
@@ -369,6 +737,8 @@ def _soil_sensor_auto_panel(sensor_id: str) -> None:
 
 
 def page_sol() -> None:
+    if _userware_blocked_banner("sol"):
+        return
     st.subheader("Sol & plan de nutrition")
     st.caption(
         "Flux automatique capteur terrain → base SQLite → analyse NPK / pH / humidité "
@@ -419,7 +789,7 @@ def page_accueil() -> None:
     )
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        st.metric("Modules métier", "6", help="Onglets fonctionnels")
+        st.metric("Modules métier", "7", help="Onglets fonctionnels + Userware")
     with c2:
         st.metric("APIs gratuites", "Open-Meteo + Nominatim", help="Sans clé")
     with c3:
@@ -431,10 +801,11 @@ def page_accueil() -> None:
     with st.container(border=True):
         st.markdown("**Par où commencer ?**")
         st.markdown(
+            "- **Userware — Mes données** : consentements, journal, droits RGPD  \n"
             "- **Météo & parcelle** : saisir un lieu pour obtenir conditions actuelles  \n"
             "- **Sol & nutrition** : flux capteur sol simulé → base de données → recommandations  \n"
             "- **Eau & irrigation** : capteurs IoT météo / pluie / sol → base dédiée → planning  \n"
-            "- **Diagnostic IA** : charger une image de feuille ou de plante"
+            "- **Diagnostic IA** : charger une image de feuille ou de plante (local)"
         )
 
 
@@ -526,7 +897,12 @@ def page_dataset() -> None:
 
 
 def _resolve_meteo_place_from_coords(lat: float, lon: float) -> str:
-    loc = svc.reverse_geocode(lat, lon)
+    if not userware.has_consent("geocoding_osm"):
+        return f"{lat:.4f}, {lon:.4f}"
+    try:
+        loc = svc.reverse_geocode(lat, lon)
+    except ConsentRequiredError:
+        return f"{lat:.4f}, {lon:.4f}"
     if loc and loc.get("name"):
         return str(loc["name"])
     return f"{lat:.4f}, {lon:.4f}"
@@ -546,16 +922,32 @@ def _auto_detect_meteo_place() -> None:
     if st.session_state.meteo_geo_status != "pending":
         return
 
+    if not userware.has_consent("location_gps"):
+        if userware.has_consent("location_ip"):
+            ip_loc = svc.get_ip_geolocation()
+            if ip_loc:
+                st.session_state.meteo_place = ip_loc["name"]
+                st.session_state.meteo_geo_status = "ip"
+            else:
+                st.session_state.meteo_geo_status = "failed"
+        else:
+            userware.log_audit("location_gps", "meteo", "", "blocked", "consent_missing")
+            st.session_state.meteo_geo_status = "failed"
+        return
+
     geo_key = f"meteo_geolocation_{st.session_state.meteo_geo_attempt}"
     geo = get_geolocation(component_key=geo_key)
     if geo is None:
         return
 
     if geo.get("error"):
-        ip_loc = svc.get_ip_geolocation()
-        if ip_loc:
-            st.session_state.meteo_place = ip_loc["name"]
-            st.session_state.meteo_geo_status = "ip"
+        if userware.has_consent("location_ip"):
+            ip_loc = svc.get_ip_geolocation()
+            if ip_loc:
+                st.session_state.meteo_place = ip_loc["name"]
+                st.session_state.meteo_geo_status = "ip"
+            else:
+                st.session_state.meteo_geo_status = "failed"
         else:
             st.session_state.meteo_geo_status = "failed"
         return
@@ -566,6 +958,12 @@ def _auto_detect_meteo_place() -> None:
         st.session_state.meteo_geo_status = "failed"
         return
 
+    userware.log_audit(
+        "location_gps",
+        "meteo",
+        f"lat={float(lat):.4f}, lon={float(lon):.4f}, acc={coords.get('accuracy')}",
+        "allowed",
+    )
     st.session_state.meteo_place = _resolve_meteo_place_from_coords(float(lat), float(lon))
     st.session_state.meteo_geo_status = "gps"
     accuracy = coords.get("accuracy")
@@ -588,10 +986,15 @@ def _meteo_geo_status_caption() -> None:
     elif status == "ip":
         st.caption("Position approximative (adresse IP) — précisez le lieu si besoin.")
     elif status == "failed":
-        st.caption("Position non détectée — saisissez un lieu manuellement.")
+        st.caption(
+            "Position non détectée — saisissez un lieu manuellement "
+            "(ou accordez les flux GPS/IP dans Userware)."
+        )
 
 
 def page_meteo() -> None:
+    if _userware_blocked_banner("meteo"):
+        return
     st.subheader("Météo & géolocalisation")
     st.caption("Géocodage (Nominatim) puis conditions actuelles (Open-Meteo).")
     st.markdown(
@@ -641,6 +1044,9 @@ def page_meteo() -> None:
             with st.container(border=True):
                 st.markdown("**Recommandation irrigation**")
                 st.info(reco)
+        except ConsentRequiredError as exc:
+            st.error(f"Échange bloqué par Userware : {exc}")
+            st.info("Accordez le flux concerné dans l'onglet **Userware — Mes données**.")
         except Exception as exc:
             st.error(str(exc))
 
@@ -652,7 +1058,15 @@ def _irrigation_sensor_auto_panel(parcel_id: str) -> None:
 
 
 def _render_irrigation_sensor_snapshot(parcel_id: str, ingest: bool) -> None:
+    if _userware_blocked_banner("eau"):
+        return
     irrigation_sensor.ensure_demo_parcel(parcel_id)
+    if ingest:
+        if not userware.check_and_log(
+            "sensor_irrigation_local", "eau", f"parcel={parcel_id}"
+        ):
+            st.warning("Ingestion capteurs bloquée — consentement requis (Userware).")
+            ingest = False
     if ingest:
         irrigation_sensor.simulate_and_ingest_all(parcel_id)
 
@@ -753,6 +1167,8 @@ def _render_irrigation_sensor_snapshot(parcel_id: str, ingest: bool) -> None:
 
 
 def page_eau() -> None:
+    if _userware_blocked_banner("eau"):
+        return
     st.subheader("Eau & irrigation")
     st.caption(
         "Flux IoT multi-capteurs (météo, pluie, sol) → tables SQLite dédiées → "
@@ -850,6 +1266,8 @@ def page_integrations() -> None:
 
 
 def page_croissance() -> None:
+    if _userware_blocked_banner("croissance"):
+        return
     st.subheader("Suivi de croissance")
     st.caption("Historique de hauteur (et optionnellement nombre de feuilles) ; estimation de stade.")
     sample = """date,height_cm,leaf_count
@@ -859,6 +1277,9 @@ def page_croissance() -> None:
     csv_text = st.text_area("Données CSV", value=sample, height=140)
     h_test = st.number_input("Hauteur pour estimer le stade (cm)", 0.0, 200.0, 25.0)
     if st.button("Analyser la série", type="primary"):
+        if not userware.check_and_log("growth_csv_local", "croissance", "import CSV"):
+            st.error("Analyse bloquée — consentement requis (Userware).")
+            return
         try:
             gdf = pd.read_csv(StringIO(csv_text))
             tracked = svc.track_growth(gdf.to_dict("records"))
@@ -878,81 +1299,273 @@ def page_croissance() -> None:
             st.error(str(exc))
 
 
-def page_ia() -> None:
-    st.subheader("Diagnostic sanitaire — vision par ordinateur")
-    st.caption(
-        "Modèle **Keras** (`.keras`) ou **PyTorch** (`.pt`) : classification multi-classes "
-        "(maladies / santé des feuilles). Libellés : dossier `train/` pour Keras, fichier pour Lightning."
+DISEASE_FR = {
+    "healthy": "Sain",
+    "Early_blight": "Mildiou précoce",
+    "Late_blight": "Mildiou tardif",
+    "Leaf_Mold": "Moisissure des feuilles",
+    "Leaf_scorch": "Brûlure foliaire",
+    "Septoria_leaf_spot": "Septoriose",
+    "Spider_mites Two-spotted_spider_mite": "Acariens",
+    "Target_Spot": "Taches ciblées",
+    "Yellow_Leaf_Curl_Virus": "Virus enroulement jaune",
+    "Mosaic_virus": "Virus de la mosaïque",
+    "Bacterial_spot": "Tache bactérienne",
+    "Black_rot": "Pourriture noire",
+    "Cedar_apple_rust": "Rouille du cèdre-pommier",
+    "Powdery_mildew": "Oïdium",
+    "Common_rust": "Rouille commune",
+    "Northern_Leaf_Blight": "Brûlure nordique",
+    "Gray_leaf_spot": "Tache grise",
+    "Haunglongbing_(Citrus_greening)": "Huanglongbing (greening)",
+}
+
+CROP_FR = {
+    "Apple": "Pomme",
+    "Blueberry": "Myrtille",
+    "Cherry": "Cerise",
+    "Corn": "Maïs",
+    "Grape": "Raisin",
+    "Orange": "Orange",
+    "Peach": "Pêche",
+    "Pepper": "Poivron",
+    "Potato": "Pomme de terre",
+    "Raspberry": "Framboise",
+    "Soybean": "Soja",
+    "Squash": "Courge",
+    "Strawberry": "Fraise",
+    "Tomato": "Tomate",
+}
+
+
+def _parse_plant_label(raw: str) -> Dict[str, str]:
+    if "___" in raw:
+        crop, condition = raw.split("___", 1)
+    elif "__" in raw:
+        parts = raw.split("__", 1)
+        crop, condition = (parts[0], parts[1]) if len(parts) == 2 else (raw, "")
+    else:
+        crop, condition = raw, ""
+    crop_fr = CROP_FR.get(crop, crop.replace("_", " "))
+    cond_fr = DISEASE_FR.get(condition, condition.replace("_", " "))
+    is_healthy = condition.lower() == "healthy" or "healthy" in raw.lower()
+    display = f"{crop_fr} — {cond_fr}" if condition else crop_fr
+    return {
+        "crop": crop,
+        "crop_fr": crop_fr,
+        "condition": condition,
+        "condition_fr": cond_fr,
+        "display": display,
+        "is_healthy": is_healthy,
+    }
+
+
+def _ia_confidence_style(conf: float) -> tuple[str, str, str]:
+    if conf >= 0.8:
+        return "#1b6e3f", "#e8f6ee", "Élevée"
+    if conf >= 0.5:
+        return "#d68910", "#fef5e7", "Modérée"
+    return "#c0392b", "#fdecea", "Faible"
+
+
+def _run_ia_diagnosis(model_path: str, img: Image.Image) -> Dict[str, Any]:
+    if not userware.check_and_log("image_inference_local", "ia", "diagnostic image"):
+        raise PermissionError("Diagnostic bloqué — consentement requis (Userware).")
+    bundle = load_diagnostic_model(model_path)
+    if bundle is None:
+        raise FileNotFoundError("Modèle introuvable — vérifiez le chemin.")
+    pred = predict_diagnostic(bundle, img, model_path=model_path)
+    pred_idx = int(np.argmax(pred))
+    conf = float(pred[pred_idx])
+    classes: List[str] = []
+    if bundle.get("class_names"):
+        classes = list(bundle["class_names"])
+    if not classes and bundle.get("backend") == "keras":
+        classes = get_keras_class_names(_ROOT)
+    pred_label = classes[pred_idx] if pred_idx < len(classes) else f"classe_{pred_idx}"
+    parsed = _parse_plant_label(pred_label)
+    topk = np.argsort(pred)[-5:][::-1]
+    rows = []
+    for i in topk:
+        label = classes[i] if i < len(classes) else f"classe_{int(i)}"
+        info = _parse_plant_label(label)
+        rows.append(
+            {
+                "Libellé": info["display"],
+                "Score": float(pred[i]),
+                "Score %": f"{float(pred[i]):.1%}",
+            }
+        )
+    return {
+        "pred_label": pred_label,
+        "parsed": parsed,
+        "conf": conf,
+        "backend": bundle.get("backend", "—"),
+        "rows": rows,
+        "chart_df": pd.DataFrame(rows).set_index("Libellé")["Score"],
+    }
+
+
+def _ia_page_header() -> None:
+    st.markdown(
+        """
+<div class="sa-ia-hero">
+  <h3>Diagnostic IA</h3>
+  <p>Photo de feuille ou de plante — analyse locale, sans envoi sur Internet.</p>
+</div>
+        """,
+        unsafe_allow_html=True,
     )
-    with st.expander("Configuration Windows / TensorFlow", expanded=True):
+
+
+def _render_ia_score_bars(rows: List[Dict[str, Any]]) -> None:
+    for row in rows:
+        score = float(row["Score"])
+        pct = max(4, int(score * 100))
         st.markdown(
-            "L’erreur **`No module named 'tensorflow.python'`** vient d’un TensorFlow **mal installé** "
-            "(souvent avec le **Python du Microsoft Store** : chemins trop longs).\n\n"
-            "1. **Fermez** cette fenêtre Streamlit.\n"
-            "2. Depuis l’explorateur, ouvrez le dossier du projet et **double-cliquez** sur "
-            "**`run_smartagri_front.bat`** (il utilise `%USERPROFILE%\\sa_venv\\Scripts\\python.exe`).\n"
-            "3. Si `sa_venv` n’existe pas, dans **cmd** ou **PowerShell** :\n"
-            "```\n"
-            "python -m venv %USERPROFILE%\\sa_venv\n"
-            "%USERPROFILE%\\sa_venv\\Scripts\\pip install tensorflow streamlit pandas numpy requests Pillow\n"
-            "```\n"
-            "4. Sous **Cursor / VS Code** : interpréteur Python = "
-            "`${env:USERPROFILE}\\\\sa_venv\\\\Scripts\\\\python.exe` (déjà dans `.vscode/settings.json`)."
+            f"""
+<div class="sa-ia-score-row">
+  <div class="sa-ia-score-label">{row['Libellé']} <span style="color:#1b6e3f;font-weight:600;">{row['Score %']}</span></div>
+  <div class="sa-ia-score-bar"><div class="sa-ia-score-fill" style="width:{pct}%;"></div></div>
+</div>
+            """,
+            unsafe_allow_html=True,
         )
 
-    default_model = str(_ROOT / "plant_disease_resnet50.keras")
-    model_path = st.text_input(
-        "Chemin du fichier modèle (.keras ou .pt)",
-        value=default_model,
-        help="Keras : noms de classes déduits du dossier `train/` (voir dataset). PyTorch Lightning : libellés embarqués dans le `.pt`.",
+
+def _render_ia_result_panel(result: Dict[str, Any]) -> None:
+    parsed = result["parsed"]
+    conf = result["conf"]
+    color, bg, conf_label = _ia_confidence_style(conf)
+    icon = "✅" if parsed["is_healthy"] else "⚠️"
+    status_text = "Plante saine" if parsed["is_healthy"] else "Anomalie possible"
+    st.markdown(
+        f"""
+<div style="padding:1.15rem 1.25rem;border-radius:14px;background:{bg};border:1px solid {color}44;margin-bottom:1rem;">
+  <div style="font-size:0.78rem;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:{color};">Résultat</div>
+  <div style="font-size:1.55rem;margin:0.35rem 0;">{icon} {status_text}</div>
+  <div style="font-size:1.2rem;font-weight:700;color:#1a241c;">{parsed['display']}</div>
+  <div style="margin-top:0.45rem;color:{color};font-weight:600;">Confiance {conf_label} — {conf:.1%}</div>
+</div>
+        """,
+        unsafe_allow_html=True,
     )
-    uploaded_file = st.file_uploader("Image à analyser", type=["jpg", "jpeg", "png"])
+    st.progress(min(1.0, conf))
+    m1, m2 = st.columns(2)
+    m1.metric("Culture", parsed["crop_fr"])
+    m2.metric("État détecté", parsed["condition_fr"])
 
-    if st.button("Lancer le diagnostic", type="primary"):
-        try:
-            bundle = load_diagnostic_model(model_path)
-            if bundle is None:
-                st.error("Modèle introuvable — vérifiez le chemin.")
-            elif uploaded_file is None:
-                st.warning("Ajoutez une image.")
-            else:
-                img = Image.open(uploaded_file)
-                cimg, cres = st.columns([1, 2])
-                with cimg:
-                    st.image(img, caption="Image analysée", use_container_width=True)
-                pred = predict_diagnostic(bundle, img, model_path=model_path)
-                pred_idx = int(np.argmax(pred))
-                conf = float(pred[pred_idx])
-                classes: List[str] = []
-                if bundle.get("class_names"):
-                    classes = list(bundle["class_names"])
-                if not classes and bundle.get("backend") == "keras":
-                    classes = get_keras_class_names(_ROOT)
+    st.markdown("##### Hypothèses du modèle")
+    _render_ia_score_bars(result["rows"])
 
-                pred_label = classes[pred_idx] if pred_idx < len(classes) else f"classe_{pred_idx}"
-                with cres:
-                    st.metric("Classe prédite", pred_label, f"confiance {conf:.1%}")
-                    st.progress(min(1.0, conf))
-                    topk = np.argsort(pred)[-5:][::-1]
-                    rows = []
-                    for i in topk:
-                        label = classes[i] if i < len(classes) else f"classe_{int(i)}"
-                        rows.append({"Rang": len(rows) + 1, "Libellé": label, "Score": float(pred[i])})
-                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        except Exception as exc:
-            st.error(f"{exc}")
-            mp = Path(model_path).suffix.lower()
-            if mp in (".keras", ".h5"):
-                st.info(
-                    "**À faire :** arrêter Streamlit, puis relancer l’app uniquement via "
-                    "**`run_smartagri_front.bat`** ou la commande :  \n"
-                    r"`%USERPROFILE%\sa_venv\Scripts\python.exe -m streamlit run smartagri_front.py`"
-                )
-            elif mp in (".pt", ".pth"):
-                st.info(
-                    "Vérifiez que **torch** et **torchvision** sont installés :  \n"
-                    r"`pip install torch torchvision`"
-                )
+    with st.container(border=True):
+        st.markdown("##### Conseils")
+        if parsed["is_healthy"]:
+            st.success(
+                "Aucune maladie majeure détectée. Surveillez la parcelle et refaites un diagnostic "
+                "si de nouveaux symptômes apparaissent."
+            )
+        else:
+            st.warning(
+                f"**{parsed['condition_fr']}** possible sur **{parsed['crop_fr']}**. "
+                "Isolez la plante si besoin, évitez l'arrosage foliaire et confirmez avec un professionnel."
+            )
+        if conf < 0.5:
+            st.info("Photo peu concluante : lumière naturelle, une feuille nette, sans flou.")
+
+
+def page_ia() -> None:
+    if _userware_blocked_banner("ia"):
+        return
+
+    _ia_page_header()
+
+    tip1, tip2, tip3 = st.columns(3)
+    with tip1:
+        st.markdown('<div class="sa-ia-tip"><strong>1.</strong> Cadrez une feuille au centre</div>', unsafe_allow_html=True)
+    with tip2:
+        st.markdown('<div class="sa-ia-tip"><strong>2.</strong> Privilégiez la lumière du jour</div>', unsafe_allow_html=True)
+    with tip3:
+        st.markdown('<div class="sa-ia-tip"><strong>3.</strong> Lancez l\'analyse locale</div>', unsafe_allow_html=True)
+
+    model_path = str(_ROOT / "plant_disease_resnet50.keras")
+    uploaded_file = st.file_uploader(
+        "Choisir une image",
+        type=["jpg", "jpeg", "png", "webp"],
+        key="ia_upload",
+        label_visibility="collapsed",
+    )
+    auto_analyze = st.toggle("Analyser automatiquement après l'envoi", value=True, key="ia_auto_analyze")
+
+    col_photo, col_result = st.columns([1, 1], gap="large")
+
+    with col_photo:
+        st.markdown("##### Votre photo")
+        if uploaded_file is None:
+            st.markdown(
+                """
+<div class="sa-ia-empty">
+  <div style="font-size:2rem;margin-bottom:0.5rem;">🌿</div>
+  <strong>Aucune image pour l'instant</strong><br>
+  Utilisez le sélecteur ci-dessus pour ajouter une photo JPG ou PNG.
+</div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            img = Image.open(uploaded_file)
+            st.image(img, use_container_width=True)
+            run = auto_analyze
+            if not auto_analyze:
+                run = st.button("Analyser cette photo", type="primary", use_container_width=True)
+            if run:
+                try:
+                    with st.spinner("Analyse en cours…"):
+                        result = _run_ia_diagnosis(model_path, img)
+                    st.session_state.ia_last_result = result
+                    st.session_state.ia_last_upload = uploaded_file.name
+                except PermissionError as exc:
+                    st.error(str(exc))
+                except FileNotFoundError:
+                    st.error("Modèle introuvable. Placez `plant_disease_resnet50.keras` à la racine du projet.")
+                except Exception as exc:
+                    st.error(f"{exc}")
+                    st.caption(
+                        "Problème TensorFlow ? Relancez via **`run_smartagri_front.bat`** "
+                        "(`%USERPROFILE%\\sa_venv`)."
+                    )
+
+    with col_result:
+        st.markdown("##### Diagnostic")
+        has_result = (
+            uploaded_file is not None
+            and st.session_state.get("ia_last_result")
+            and st.session_state.get("ia_last_upload") == uploaded_file.name
+        )
+        if has_result:
+            _render_ia_result_panel(st.session_state.ia_last_result)
+        elif uploaded_file is not None:
+            st.markdown(
+                """
+<div class="sa-ia-empty" style="padding:2rem 1rem;">
+  <div style="font-size:1.75rem;margin-bottom:0.4rem;">🔍</div>
+  <strong>Prêt à analyser</strong><br>
+  Cliquez sur le bouton ou activez l'analyse automatique.
+</div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                """
+<div class="sa-ia-empty" style="padding:2rem 1rem;">
+  <div style="font-size:1.75rem;margin-bottom:0.4rem;">📋</div>
+  <strong>Le résultat s'affichera ici</strong><br>
+  Culture détectée, état de santé et conseils pratiques.
+</div>
+                """,
+                unsafe_allow_html=True,
+            )
 
 
 # ——— App ———
@@ -960,6 +1573,9 @@ def page_ia() -> None:
 inject_styles()
 sidebar_app()
 hero_block()
+
+userware.init_userware_db()
+render_userware_wizard()
 
 tabs = st.tabs(
     [
@@ -969,6 +1585,7 @@ tabs = st.tabs(
         "Eau & irrigation",
         "Croissance",
         "Diagnostic IA",
+        "Userware — Mes données",
     ]
 )
 
@@ -984,6 +1601,8 @@ with tabs[4]:
     page_croissance()
 with tabs[5]:
     page_ia()
+with tabs[6]:
+    page_userware()
 
 st.markdown(
     '<p class="sa-foot">SmartAgri — Projet agriculture intelligente · Données à titre indicatif, valider sur le terrain.</p>',
