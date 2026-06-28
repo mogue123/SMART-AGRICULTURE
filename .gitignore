@@ -3,14 +3,19 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# Large local assets
+# Large local assets / ML models (GitHub limit 100 MB)
 New Plant Diseases Dataset(Augmented)/
 plant_disease_resnet50.keras
+**/*.keras
 *.keras
 training_checkpoints/
+**/training_checkpoints/
 data_training_executed.ipynb
 training_full.log
 *.log
 data/soil_sensors.db
 data/irrigation_sensors.db
 data/userware.db
+data/auth.db
+data/network.db
+data/network_attachments/

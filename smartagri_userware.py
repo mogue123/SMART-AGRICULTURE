@@ -15,25 +15,25 @@ from typing import Any, Dict, List, Optional
 _ROOT = Path(__file__).resolve().parent
 DB_PATH = _ROOT / "data" / "userware.db"
 
+COMPOSE_MODULE_IDS = ("meteo", "sol", "eau", "ia")
+
+METEO_LOCATION_FLOWS = ("geocoding_osm", "location_gps", "location_ip")
+
 MODULES: Dict[str, Dict[str, str]] = {
     "meteo": {
-        "label": "Météo & parcelle",
+        "label": "Méteo",
         "description": "Savoir le temps et l'humidité sur ma parcelle",
     },
     "sol": {
-        "label": "Sol & nutrition",
+        "label": "Recommandation Fertilisation",
         "description": "Analyser mon sol et recevoir des conseils d'engrais",
     },
     "eau": {
-        "label": "Eau & irrigation",
+        "label": "Irrigation Optimisée",
         "description": "Gérer l'arrosage selon la météo et l'humidité du sol",
     },
-    "croissance": {
-        "label": "Croissance",
-        "description": "Suivre la croissance de mes cultures",
-    },
     "ia": {
-        "label": "Diagnostic IA",
+        "label": "Santé Cultures",
         "description": "Identifier les maladies sur une photo de plante",
     },
     "integrations": {
@@ -43,10 +43,9 @@ MODULES: Dict[str, Dict[str, str]] = {
 }
 
 MODULE_REQUIRED_FLOWS: Dict[str, List[str]] = {
-    "meteo": ["geocoding_osm", "weather_openmeteo"],
+    "meteo": [],
     "sol": ["sensor_soil_local"],
     "eau": ["sensor_irrigation_local"],
-    "croissance": ["growth_csv_local"],
     "ia": ["image_inference_local"],
     "integrations": [
         "partner_agromonitoring",
@@ -62,7 +61,6 @@ DATA_TYPES: Dict[str, str] = {
     "coordinates": "Les coordonnées de ma parcelle",
     "soil_measures": "Mes mesures de sol",
     "irrigation_measures": "Mes mesures d'irrigation",
-    "growth_data": "Mon suivi de culture",
     "plant_photo": "Ma photo de plante",
     "search_terms": "Mes termes de recherche",
     "parcel_ref": "La référence de ma parcelle",
@@ -171,22 +169,6 @@ DATA_FLOW_CATALOG: List[Dict[str, Any]] = [
         "legal_basis": "Consentement",
         "retention": "Jusqu'à effacement",
         "module": "eau",
-    },
-    {
-        "flow_id": "growth_csv_local",
-        "category": "exploitation",
-        "data_type": "growth_data",
-        "label": "Suivi croissance CSV",
-        "data_plain": "Mon fichier de suivi (dates, hauteur, feuilles)",
-        "recipient_plain": "Mémoire de la session en cours",
-        "sharing_plain": "Afficher des graphiques de croissance",
-        "scope": "local",
-        "purpose": "Graphiques de croissance",
-        "recipient": "Mémoire session",
-        "data_fields": "dates, hauteur, feuilles",
-        "legal_basis": "Consentement",
-        "retention": "Session",
-        "module": "croissance",
     },
     {
         "flow_id": "image_inference_local",
@@ -335,10 +317,26 @@ def flows_grouped_by_data_type() -> Dict[str, List[Dict[str, Any]]]:
     return grouped
 
 
-def consent_summary() -> Dict[str, int]:
+def consent_summary(
+    module_ids: Optional[tuple[str, ...]] = None,
+    *,
+    only_effective: bool = False,
+) -> Dict[str, int]:
+    """Résumé consentements. only_effective=True : ignore les services désactivés."""
     granted = denied = undefined = 0
     active_modules = 0
+    scope = set(module_ids) if module_ids is not None else set(MODULES.keys())
+
+    for mid in scope:
+        if is_module_enabled(mid):
+            active_modules += 1
+
     for flow in DATA_FLOW_CATALOG:
+        mid = str(flow["module"])
+        if mid not in scope:
+            continue
+        if only_effective and not is_module_enabled(mid):
+            continue
         status = get_consent(flow["flow_id"])
         if status == "granted":
             granted += 1
@@ -346,16 +344,15 @@ def consent_summary() -> Dict[str, int]:
             denied += 1
         else:
             undefined += 1
-    for mid in MODULES:
-        if is_module_enabled(mid):
-            active_modules += 1
+
+    scoped_flows = sum(1 for f in DATA_FLOW_CATALOG if str(f["module"]) in scope)
     return {
         "granted": granted,
         "denied": denied,
         "undefined": undefined,
-        "total_flows": len(DATA_FLOW_CATALOG),
+        "total_flows": scoped_flows,
         "active_modules": active_modules,
-        "total_modules": len(MODULES),
+        "total_modules": len(scope),
     }
 
 
@@ -411,7 +408,7 @@ def init_userware_db() -> Path:
             );
             CREATE TABLE IF NOT EXISTS service_composition (
                 module_id TEXT PRIMARY KEY,
-                enabled INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS audit_log (
@@ -433,6 +430,7 @@ def init_userware_db() -> Path:
         )
     seed_data_flow_catalog()
     seed_default_composition()
+    reconcile_orphan_consents()
     return DB_PATH
 
 
@@ -470,7 +468,7 @@ def seed_default_composition() -> None:
             conn.execute(
                 """
                 INSERT INTO service_composition (module_id, enabled, updated_at)
-                VALUES (?, 1, ?) ON CONFLICT(module_id) DO NOTHING
+                VALUES (?, 0, ?) ON CONFLICT(module_id) DO NOTHING
                 """,
                 (module_id, ts),
             )
@@ -480,6 +478,35 @@ def seed_default_composition() -> None:
             ON CONFLICT(key) DO NOTHING
             """
         )
+
+
+def ensure_compose_services_default_disabled() -> None:
+    """Une fois par installation : les 4 services métier démarrent désactivés."""
+    init_userware_db()
+    with _connect() as conn:
+        done = conn.execute(
+            "SELECT 1 FROM user_profile WHERE key = 'compose_default_v2'"
+        ).fetchone()
+        if done:
+            return
+        ts = _utc_now_iso()
+        for module_id in COMPOSE_MODULE_IDS:
+            conn.execute(
+                """
+                INSERT INTO service_composition (module_id, enabled, updated_at)
+                VALUES (?, 0, ?)
+                ON CONFLICT(module_id) DO UPDATE SET
+                    enabled = 0, updated_at = excluded.updated_at
+                """,
+                (module_id, ts),
+            )
+        conn.execute(
+            """
+            INSERT INTO user_profile (key, value) VALUES ('compose_default_v2', '1')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """
+        )
+        reconcile_orphan_consents()
 
 
 def is_wizard_done() -> bool:
@@ -556,13 +583,48 @@ def revoke_all_consents() -> None:
             )
 
 
+def reconcile_orphan_consents() -> None:
+    """Révoque les partages encore « granted » alors que le service est désactivé."""
+    ts = _utc_now_iso()
+    with _connect() as conn:
+        for flow in DATA_FLOW_CATALOG:
+            mid = str(flow["module"])
+            if mid not in COMPOSE_MODULE_IDS:
+                continue
+            fid = str(flow["flow_id"])
+            row = conn.execute(
+                "SELECT enabled FROM service_composition WHERE module_id = ?", (mid,)
+            ).fetchone()
+            if row and bool(row["enabled"]):
+                continue
+            consent = conn.execute(
+                "SELECT status FROM consents WHERE flow_id = ?", (fid,)
+            ).fetchone()
+            if consent and str(consent["status"]) == "granted":
+                conn.execute(
+                    """
+                    INSERT INTO consents (flow_id, status, updated_at) VALUES (?, 'denied', ?)
+                    ON CONFLICT(flow_id) DO UPDATE SET status = 'denied', updated_at = excluded.updated_at
+                    """,
+                    (fid, ts),
+                )
+
+
+def reset_compose_preferences() -> None:
+    """État initial agriculteur : services composés off, partages refusés."""
+    init_userware_db()
+    for module_id in COMPOSE_MODULE_IDS:
+        set_module_enabled(module_id, False)
+    reconcile_orphan_consents()
+
+
 def is_module_enabled(module_id: str) -> bool:
     init_userware_db()
     with _connect() as conn:
         row = conn.execute(
             "SELECT enabled FROM service_composition WHERE module_id = ?", (module_id,)
         ).fetchone()
-    return bool(row["enabled"]) if row else True
+    return bool(row["enabled"]) if row else False
 
 
 def set_module_enabled(module_id: str, enabled: bool) -> None:
@@ -575,6 +637,8 @@ def set_module_enabled(module_id: str, enabled: bool) -> None:
             """,
             (module_id, 1 if enabled else 0, _utc_now_iso()),
         )
+    if not enabled:
+        set_module_consents(module_id, False)
 
 
 def list_composition() -> List[Dict[str, Any]]:
@@ -593,12 +657,82 @@ def list_composition() -> List[Dict[str, Any]]:
 def module_ready(module_id: str) -> tuple[bool, List[str]]:
     if not is_module_enabled(module_id):
         return False, ["Service désactivé"]
+    if module_id == "meteo":
+        return _module_ready_meteo()
     missing: List[str] = []
     for fid in MODULE_REQUIRED_FLOWS.get(module_id, []):
         if not has_consent(fid):
             display = flow_display(fid)
             missing.append(str(display.get("data_plain") or display.get("label") or fid))
     return len(missing) == 0, missing
+
+
+def _module_ready_meteo() -> tuple[bool, List[str]]:
+    """Parcours adresse saisie : geocoding_osm suffit (météo incluse pour ce lieu)."""
+    if has_consent("geocoding_osm"):
+        return True, []
+
+    missing: List[str] = []
+    has_auto = has_consent("location_gps") or has_consent("location_ip")
+    if not has_auto:
+        missing.append(
+            "Un moyen de localisation (adresse saisie, GPS ou position approximative)"
+        )
+        return False, missing
+
+    if not has_consent("weather_openmeteo"):
+        display = flow_display("weather_openmeteo")
+        missing.append(
+            str(display.get("data_plain") or display.get("label") or "weather_openmeteo")
+        )
+    return len(missing) == 0, missing
+
+
+def has_meteo_weather_consent(*, via_address: bool = False) -> bool:
+    """Open-Meteo : consentement direct ou inclus dans le parcours adresse saisie."""
+    if has_consent("weather_openmeteo"):
+        return True
+    return bool(via_address and has_consent("geocoding_osm"))
+
+
+def require_meteo_weather_consent(
+    lat: float, lon: float, *, via_address: bool = False
+) -> None:
+    init_userware_db()
+    if not is_module_enabled("meteo"):
+        log_audit(
+            "weather_openmeteo",
+            "meteo",
+            f"lat={lat:.4f}, lon={lon:.4f}",
+            "blocked",
+            "module_disabled",
+        )
+        raise ConsentRequiredError("weather_openmeteo")
+    if has_consent("weather_openmeteo"):
+        log_audit(
+            "weather_openmeteo",
+            "meteo",
+            f"lat={lat:.4f}, lon={lon:.4f}",
+            "allowed",
+        )
+        return
+    if via_address and has_consent("geocoding_osm"):
+        log_audit(
+            "weather_openmeteo",
+            "meteo",
+            f"lat={lat:.4f}, lon={lon:.4f}",
+            "allowed",
+            "via_geocoding_osm",
+        )
+        return
+    log_audit(
+        "weather_openmeteo",
+        "meteo",
+        f"lat={lat:.4f}, lon={lon:.4f}",
+        "blocked",
+        "consent_missing",
+    )
+    raise ConsentRequiredError("weather_openmeteo")
 
 
 def _flow_recipient(flow_id: str) -> str:

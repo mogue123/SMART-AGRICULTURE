@@ -417,7 +417,9 @@ def get_ip_geolocation() -> Optional[Dict[str, Any]]:
     return {"name": name, "lat": lat_f, "lon": lon_f, "source": "ip"}
 
 
-def get_current_weather(lat: float, lon: float) -> Dict[str, Any]:
+def get_current_weather(
+    lat: float, lon: float, *, via_address: bool = False
+) -> Dict[str, Any]:
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -425,13 +427,8 @@ def get_current_weather(lat: float, lon: float) -> Dict[str, Any]:
         "current": "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m",
         "timezone": "auto",
     }
-    data = _get_json_with_consent(
-        "weather_openmeteo",
-        "meteo",
-        f"lat={lat:.4f}, lon={lon:.4f}",
-        url,
-        params=params,
-    )
+    userware.require_meteo_weather_consent(lat, lon, via_address=via_address)
+    data = _get_json(url, params=params)
     current = data.get("current", {})
     return {
         "temperature_c": current.get("temperature_2m"),
@@ -873,28 +870,6 @@ def irrigation_recommendation_plan(
         "crop_stage": crop_stage,
         "irrigation_method": irrigation_method,
     }
-
-
-def track_growth(records: List[Dict[str, Any]]) -> pd.DataFrame:
-    growth_df = pd.DataFrame(records).copy()
-    if growth_df.empty:
-        return growth_df
-    growth_df["date"] = pd.to_datetime(growth_df["date"])
-    growth_df = growth_df.sort_values("date").reset_index(drop=True)
-    growth_df["height_delta_cm"] = growth_df["height_cm"].diff()
-    if "leaf_count" in growth_df.columns:
-        growth_df["leaf_delta"] = growth_df["leaf_count"].diff()
-    return growth_df
-
-
-def estimate_growth_stage(height_cm: float) -> str:
-    if height_cm < 10:
-        return "seedling"
-    if height_cm < 30:
-        return "vegetative"
-    if height_cm < 60:
-        return "pre-flowering"
-    return "mature"
 
 
 def analyze_soil(

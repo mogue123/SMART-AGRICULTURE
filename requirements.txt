@@ -10,3 +10,4 @@ certifi
 urllib3
 Pillow
 kagglehub
+plotly

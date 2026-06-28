@@ -1,0 +1,17 @@
+[28/03/2026 17:19:48,47] Demarrage entrainement complet 
+c:\venv-smartagri\Lib\site-packages\zmq\_future.py:718: RuntimeWarning: Proactor event loop does not implement add_reader family of methods required for zmq. Registering an additional selector thread for add_reader support via tornado. Use `asyncio.set_event_loop_policy(WindowsSelectorEventLoopPolicy())` to avoid this warning.
+  self._get_loop()
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1774714794.167712    9476 port.cc:153] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1774714796.922149    9476 port.cc:153] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.
+I0000 00:00:1774714803.170892    9476 cpu_feature_guard.cc:227] This TensorFlow binary is optimized to use available CPU instructions in performance-critical operations.
+To enable the following instructions: SSE3 SSE4.1 SSE4.2 AVX AVX2 FMA, in other operations, rebuild TensorFlow with the appropriate compiler flags.
+Executing data.ipynb cells 12–13 (DL setup + train)...
+SMARTAGRI_QUICK_TRAIN = ''
+Done. Outputs saved to: C:\Users\PC\Documents\Mine\study\fil_rouge_notes\SmartAgri-main\SmartAgri-main\data_training_executed.ipynb
+[29/03/2026 15:38:15,47] Termine code 0 
+[17/06/2026 15:00:02,12] Demarrage entrainement complet 
+c:\venv-smartagri\Lib\site-packages\zmq\_future.py:718: RuntimeWarning: Proactor event loop does not implement add_reader family of methods required for zmq. Registering an additional selector thread for add_reader support via tornado. Use `asyncio.set_event_loop_policy(WindowsSelectorEventLoopPolicy())` to avoid this warning.
+  self._get_loop()
+^C
